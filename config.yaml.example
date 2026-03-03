@@ -1,0 +1,69 @@
+audio:
+  sample_rate: 16000
+  channels: 1
+  device: default
+  frame_ms: 30
+
+vad:
+  backend: webrtcvad
+  webrtcvad_mode: 2
+  speech_start_threshold: 0.6
+  speech_end_silence_ms: 650
+  min_utterance_ms: 400
+  max_utterance_ms: 20000
+  start_window_ms: 300
+  pre_roll_ms: 120
+  post_roll_ms: 120
+
+asr:
+  engine: sensevoice-small
+  # HF cache root is OK; code auto-picks latest snapshot.
+  model_path: ~/.cache/huggingface/hub/models--FunAudioLLM--SenseVoiceSmall/
+  device: cpu  # try: mps (Apple Silicon) / auto
+  workers: 1
+  timeout_ms: 15000
+  language: auto
+  use_itn: true
+
+storage:
+  data_dir: ./data
+  transcript_path: ./data/transcript.md
+  events_path: ./data/events.jsonl
+  kimi_raw_dir: ./data/kimi_raw
+
+kimi:
+  mode: cli
+  command: kimi
+  timeout_ms: 20000
+  prompt_template_path: ./prompts/kimi.md
+  context_last_n_utterances: 10
+  debounce_ms: 800
+  buffer_ms: 1200
+  throttle_ms: 10000
+  min_trigger_chars: 3
+  rate_limit_backoff_step_ms: 10000
+  rate_limit_backoff_max_ms: 120000
+
+filters:
+  enabled: true
+  blacklist_regex_path: ./filters/asr_blacklist_regex.txt
+  drop_punct_only: true
+  drop_single_hangul: true
+  drop_hangul_only_max_chars: 2
+
+ui:
+  web_host: 127.0.0.1
+  web_port: 17890
+  overlay:
+    enabled: true
+    always_on_top: true
+    width_px: 520
+    height_px: 90
+    position: top_right
+    margin_px: 16
+    marquee: true
+    font_size: 16
+
+app:
+  timezone: America/Los_Angeles
+  poll_interval_ms: 200

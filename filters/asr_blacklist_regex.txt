@@ -1,0 +1,28 @@
+# One regex per line. Blank lines and lines starting with "#" are ignored.
+#
+# This list is meant to catch common VAD false-positives / meaningless ASR outputs,
+# so they won't trigger Kimi.
+#
+# Tips:
+# - Use inline flags like (?i) for case-insensitive.
+
+# single dot / ellipsis variants (punct/symbol-only is also dropped by code)
+^\.+$
+^。+$
+^…+$
+
+# common filler / hesitation (allow trailing punctuation)
+^(嗯|嗯嗯|呃|额|啊|唔|哈|嘿|哎|哦|对|好|行|是|可以|好的)+[。.!?！？…，,]*$
+
+# single ascii letter (observed: "I.", "W.")
+(?i)^[a-z][.。!?！？…，,]*$
+
+# observed frequent false positives in current logs
+(?i)^yeah[.。!?！？…]*$
+(?i)^i[.。!?！？…]*$
+
+# Hangul-only short outputs are already dropped by code via:
+# - filters.drop_single_hangul
+# - filters.drop_hangul_only_max_chars
+# Keeping an explicit regex here makes it easier to audit/edit without touching code.
+^[\u1100-\u11FF\u3130-\u318F\uAC00-\uD7A3]{1,2}$
