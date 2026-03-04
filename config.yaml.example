@@ -16,14 +16,41 @@ vad:
   post_roll_ms: 120
 
 asr:
-  engine: sensevoice-small
+  engine: sensevoice-small  # or: paraformer-vad-punc-spk
   # HF cache root is OK; code auto-picks latest snapshot.
   model_path: ~/.cache/huggingface/hub/models--FunAudioLLM--SenseVoiceSmall/
   device: cpu  # try: mps (Apple Silicon) / auto
+  # Optional cap for Apple Silicon MPS memory usage. 0 disables.
+  mps_memory_fraction: 0.0
   workers: 1
   timeout_ms: 15000
   language: auto
   use_itn: true
+  # Defensive backpressure / ordering safety
+  utterance_queue_maxsize: 32
+  asr_out_queue_maxsize: 128
+  writer_gap_timeout_ms: 5000
+  writer_max_pending: 512
+  # FunASR pipeline (used when engine=paraformer-vad-punc-spk)
+  funasr_model: paraformer-zh
+  funasr_hub: hf
+  vad_model: fsmn-vad
+  punc_model: ct-punc
+  spk_model: cam++
+  spk_mode: punc_segment
+
+sd:
+  enabled: false
+  # Speaker embedding model (FunASR HF alias: "cam++")
+  model: cam++
+  hub: hf
+  device: auto  # try: mps (Apple Silicon) / cpu
+  mps_memory_fraction: 0.0
+  cosine_threshold: 0.75
+  max_speakers: 6
+  ema_alpha: 0.15
+  min_duration_ms: 900
+  use_vad_crop: true
 
 storage:
   data_dir: ./data

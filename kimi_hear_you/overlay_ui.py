@@ -78,6 +78,9 @@ class OverlayWindow:
 
     def _set_text(self, s: str) -> None:
         s = (s or "").strip()
+        low = s.lower()
+        if low.startswith("asr:"):
+            s = s[4:].strip()
         if not s:
             s = "（空）"
         self.label.configure(text=s)
@@ -101,4 +104,3 @@ class OverlayWindow:
             self.root.destroy()
         except Exception:
             pass
-

@@ -112,10 +112,11 @@ def create_app(*, events_path: str | Path, web_port: int, filters_cfg: FilterCon
         asrRoot.innerHTML = asr.map(e => {{
           const t = e.utterance_time || e.time || "";
           const filtered = !!(e.meta && e.meta.filtered);
+          const spk = (e.meta && e.meta.speaker) ? ("" + e.meta.speaker) : "";
           const reason = (e.meta && e.meta.filter_reason) ? ("filtered: " + e.meta.filter_reason) : "";
           return `
             <div class="card ${{filtered ? "filtered" : ""}}">
-              <div class="time">${{esc(t)}}${{reason ? `<span class="tag">${{esc(reason)}}</span>` : ""}}</div>
+              <div class="time">${{esc(t)}}${{spk ? `<span class="tag">${{esc(spk)}}</span>` : ""}}${{reason ? `<span class="tag">${{esc(reason)}}</span>` : ""}}</div>
               <div class="trigger">${{esc(e.text || "")}}</div>
             </div>
           `;
@@ -125,10 +126,11 @@ def create_app(*, events_path: str | Path, web_port: int, filters_cfg: FilterCon
         root.innerHTML = data.map(e => {{
           const links = (e.search_links || []).map(l => `<a href="${{esc(l.url)}}" target="_blank">${{esc(l.label)}}</a>`).join("");
           const trigger = e.trigger?.text ?? "";
+          const spks = (e.trigger?.speakers && e.trigger.speakers.length) ? e.trigger.speakers.join(", ") : "";
           const answer = e.full_markdown ?? "";
           return `
             <div class="card" id="${{esc(e.id)}}">
-              <div class="time">${{esc(e.time)}}</div>
+              <div class="time">${{esc(e.time)}}${{spks ? `<span class="tag">${{esc(spks)}}</span>` : ""}}</div>
               <div class="summary">${{esc(e.summary)}}</div>
               <div class="trigger">${{esc(trigger)}}</div>
               <div class="links">${{links}}</div>
@@ -168,16 +170,20 @@ def create_app(*, events_path: str | Path, web_port: int, filters_cfg: FilterCon
 def read_last_events(path: Path, limit: int) -> list[dict[str, Any]]:
     if not path.exists():
         return []
-    lines = _tail_lines(path, max(limit * 12, limit))
     out: list[dict[str, Any]] = []
-    for ln in reversed(lines):
+    # events.jsonl mixes ASR + Kimi. When ASR is noisy, a naive "tail N lines"
+    # can easily miss recent kimi_response entries. Scan backwards until we
+    # collected enough Kimi events (or hit a safety limit).
+    for ln in _iter_lines_reverse(path, max_bytes=max(2_000_000, limit * 200_000)):
         try:
             obj = json.loads(ln)
-            if obj.get("type") != "kimi_response":
-                continue
-            out.append(obj)
         except Exception:
             continue
+        if obj.get("type") != "kimi_response":
+            continue
+        out.append(obj)
+        if len(out) >= (limit * 3):
+            break
 
     def k(e: dict[str, Any]) -> tuple[datetime, str]:
         trig = e.get("trigger") or {}
@@ -251,3 +257,34 @@ def _tail_lines(path: Path, n: int) -> list[str]:
         text = data.decode("utf-8", errors="ignore")
         lines = [l for l in text.splitlines() if l.strip()]
         return lines[-n:]
+
+
+def _iter_lines_reverse(path: Path, *, max_bytes: int) -> Any:
+    with open(path, "rb") as f:
+        f.seek(0, 2)
+        pos = f.tell()
+        if pos <= 0:
+            return
+        read_bytes = 0
+        block = 4096
+        buf = bytearray()
+        while pos > 0 and read_bytes < max_bytes:
+            step = min(block, pos)
+            pos -= step
+            f.seek(pos)
+            chunk = f.read(step)
+            read_bytes += step
+            buf[:0] = chunk
+            while True:
+                i = buf.rfind(b"\n")
+                if i < 0:
+                    break
+                line = bytes(buf[i + 1 :])
+                del buf[i:]
+                s = line.decode("utf-8", errors="ignore").strip()
+                if s:
+                    yield s
+        if buf:
+            s = buf.decode("utf-8", errors="ignore").strip()
+            if s:
+                yield s

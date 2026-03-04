@@ -16,6 +16,7 @@ from zoneinfo import ZoneInfo
 
 from .audio_listener import AudioListener, Utterance
 from .asr_sensevoice import SenseVoiceSmallASR
+from .asr_funasr_pipeline import FunASRPipelineASR, PipelineAsrOutput
 from .config import AppConfig, ensure_storage_dirs, load_config
 from .file_watcher import NewTranscript, TranscriptFileWatcher
 from .kimi_output_parser import parse_kimi_output
@@ -25,6 +26,7 @@ from .storage import EventsWriter, make_event_id
 from .transcript_writer import TranscriptMeta, TranscriptWriter
 from .utils import now_iso, read_text, write_text
 from .web_server import create_app
+from .speaker_diarization import FunASRSpeakerEmbedder, OnlineSpeakerClusterer
 from .asr_text_filter import (
     load_blacklist_regexes,
     meaningful_char_count,
@@ -42,6 +44,7 @@ def main(argv: list[str] | None = None) -> int:
     run_p.add_argument("--no-ui", action="store_true", help="Disable overlay window")
     run_p.add_argument("--no-web", action="store_true", help="Disable local web UI server")
     run_p.add_argument("--no-kimi", action="store_true", help="Disable Kimi trigger (ASR only)")
+    run_p.add_argument("--no-sd", action="store_true", help="Disable speaker diarization/embedding")
 
     args = parser.parse_args(argv)
 
@@ -61,13 +64,30 @@ def _cmd_run(args: Any) -> int:
 
     status_q: "queue.Queue[str]" = queue.Queue()
     overlay_q: "queue.Queue[str]" = queue.Queue()
-    utter_q: "queue.Queue[Utterance]" = queue.Queue()
+    utter_q_max = max(0, int(getattr(cfg.asr, "utterance_queue_maxsize", 0) or 0))
+    utter_q: "queue.Queue[Utterance]" = (
+        queue.Queue(maxsize=utter_q_max) if utter_q_max > 0 else queue.Queue()
+    )
     watch_q: "queue.Queue[NewTranscript]" = queue.Queue()
 
     overlay_enabled = (not args.no_ui) and bool(cfg.ui.overlay.enabled)
+    show_asr_in_overlay = bool(args.no_kimi)
 
     transcript_writer = TranscriptWriter(cfg.storage.transcript_path)
     events_writer = EventsWriter(cfg.storage.events_path)
+
+    sd_embedder: FunASRSpeakerEmbedder | None = None
+    sd_clusterer: OnlineSpeakerClusterer | None = None
+    sd_error_logged = False
+    if getattr(cfg, "sd", None) is not None and bool(cfg.sd.enabled) and (not args.no_sd):
+        try:
+            sd_embedder = FunASRSpeakerEmbedder(cfg.sd)
+            sd_clusterer = OnlineSpeakerClusterer(cfg.sd)
+            status_q.put(f"SD: enabled (model={cfg.sd.model}, device={sd_embedder.device})")
+        except Exception as e:
+            status_q.put(f"SD: disabled (error: {e})")
+            sd_embedder = None
+            sd_clusterer = None
 
     def status_forwarder() -> None:
         while not stop_event.is_set():
@@ -82,6 +102,43 @@ def _cmd_run(args: Any) -> int:
                 print(msg, flush=True)
 
     threading.Thread(target=status_forwarder, name="status", daemon=True).start()
+
+    def overlay_forwarder() -> None:
+        # When overlay is disabled, still surface overlay updates (mainly Kimi summaries)
+        # to stdout so users can see them in the terminal.
+        while not stop_event.is_set():
+            try:
+                msg = overlay_q.get(timeout=0.2)
+            except queue.Empty:
+                continue
+            s = (msg or "").strip()
+            if not s:
+                continue
+            low = s.lower()
+            if low.startswith("listening"):
+                print(s, flush=True)
+            elif low.startswith("asr:"):
+                print(s, flush=True)
+            elif low.startswith("kimi:"):
+                print(s, flush=True)
+            else:
+                print(f"Kimi: {s}", flush=True)
+
+    if not overlay_enabled:
+        threading.Thread(target=overlay_forwarder, name="overlay_stdout", daemon=True).start()
+
+    def emit_kimi_overlay(msg: str) -> None:
+        overlay_q.put(msg)
+        # When overlay is enabled, also print to stdout so users still see Kimi replies
+        # in the terminal (useful when the overlay is hidden/off-screen).
+        if overlay_enabled:
+            s = (msg or "").strip()
+            if not s:
+                return
+            if s.lower().startswith("kimi:"):
+                print(s, flush=True)
+            else:
+                print(f"Kimi: {s}", flush=True)
 
     # Web server
     server = None
@@ -114,9 +171,13 @@ def _cmd_run(args: Any) -> int:
         status_q.put(f"ASR: forcing workers=1 for device={cfg.asr.device}")
         asr_workers = 1
 
-    asr_out_q: "queue.Queue[dict[str, Any]]" = queue.Queue()
+    asr_out_q_max = max(0, int(getattr(cfg.asr, "asr_out_queue_maxsize", 0) or 0))
+    asr_out_q: "queue.Queue[dict[str, Any]]" = (
+        queue.Queue(maxsize=asr_out_q_max) if asr_out_q_max > 0 else queue.Queue()
+    )
 
     def asr_worker(worker_id: int) -> None:
+        nonlocal sd_error_logged
         blacklist_path = Path(cfg.filters.blacklist_regex_path)
         blacklist_mtime = blacklist_path.stat().st_mtime if blacklist_path.exists() else 0.0
         blacklist = load_blacklist_regexes(blacklist_path)
@@ -134,7 +195,14 @@ def _cmd_run(args: Any) -> int:
                 blacklist_mtime = mtime
                 blacklist = load_blacklist_regexes(blacklist_path)
 
-        model = SenseVoiceSmallASR(cfg.asr)
+        engine = str(getattr(cfg.asr, "engine", "sensevoice-small") or "sensevoice-small").strip()
+        if engine == "sensevoice-small":
+            model: Any = SenseVoiceSmallASR(cfg.asr)
+        elif engine == "paraformer-vad-punc-spk":
+            model = FunASRPipelineASR(cfg.asr)
+        else:
+            status_q.put(f"ASR error: unsupported engine={engine}")
+            return
 
         while not stop_event.is_set():
             try:
@@ -145,23 +213,44 @@ def _cmd_run(args: Any) -> int:
             try:
                 maybe_reload_blacklist()
                 t0 = time.time()
-                text = model.transcribe_pcm_s16le(utt.audio.pcm_s16le, sample_rate=utt.audio.sample_rate)
+                asr_meta: dict[str, str] = {}
+                raw = model.transcribe_pcm_s16le(utt.audio.pcm_s16le, sample_rate=utt.audio.sample_rate)
+                if isinstance(raw, PipelineAsrOutput):
+                    text = raw.text
+                    asr_meta = dict(raw.extra or {})
+                else:
+                    text = str(raw or "")
                 latency_ms = int((time.time() - t0) * 1000)
 
                 normalized = normalize_asr_text(text)
                 decision = should_drop_asr_text(normalized, cfg=cfg.filters, blacklist=blacklist)
+                speaker_embedding = None
+                if sd_embedder is not None and not decision.drop:
+                    try:
+                        speaker_embedding = sd_embedder.embed_pcm_s16le(
+                            utt.audio.pcm_s16le,
+                            sample_rate=utt.audio.sample_rate,
+                            vad_start_ms=utt.audio.vad_start_ms,
+                            vad_end_ms=utt.audio.vad_end_ms,
+                        )
+                    except Exception as e:
+                        if not sd_error_logged:
+                            status_q.put(f"SD error: {e}")
+                            sd_error_logged = True
 
                 asr_out_q.put(
                     {
                         "seq": utt.seq,
                         "time_local": utt.time_local,
                         "text": normalized,
+                        "asr_meta": asr_meta,
                         "duration_ms": utt.audio.duration_ms,
                         "vad_start_ms": utt.audio.vad_start_ms,
                         "vad_end_ms": utt.audio.vad_end_ms,
                         "latency_ms": latency_ms,
                         "filtered": decision.drop,
                         "filter_reason": decision.reason,
+                        "speaker_embedding": speaker_embedding,
                         "status": "ok",
                         "worker_id": worker_id,
                         "error": None,
@@ -188,6 +277,9 @@ def _cmd_run(args: Any) -> int:
     def asr_writer() -> None:
         pending: dict[int, dict[str, Any]] = {}
         next_seq = 1
+        gap_since_ts: float | None = None
+        gap_timeout_s = max(0.0, float(getattr(cfg.asr, "writer_gap_timeout_ms", 0) or 0) / 1000.0)
+        max_pending = max(0, int(getattr(cfg.asr, "writer_max_pending", 0) or 0))
         while not stop_event.is_set():
             try:
                 r = asr_out_q.get(timeout=0.2)
@@ -201,7 +293,36 @@ def _cmd_run(args: Any) -> int:
                 continue
             pending[seq] = r
 
-            while next_seq in pending:
+            # Defensive: drop stale results if seq ever goes backwards
+            if pending:
+                stale = [s for s in pending.keys() if s < next_seq]
+                for s in stale:
+                    pending.pop(s, None)
+                if stale:
+                    status_q.put(f"ASR warning: dropped stale seq (<{next_seq}) x{len(stale)}")
+
+            while True:
+                if next_seq not in pending:
+                    if not pending:
+                        gap_since_ts = None
+                        break
+                    if gap_since_ts is None:
+                        gap_since_ts = time.time()
+                        break
+                    if (max_pending > 0 and len(pending) > max_pending) or (
+                        gap_timeout_s > 0 and (time.time() - gap_since_ts) >= gap_timeout_s
+                    ):
+                        min_seq = min(pending.keys())
+                        if min_seq > next_seq:
+                            status_q.put(
+                                f"ASR warning: missing seq {next_seq}..{min_seq-1}; skipping ahead"
+                            )
+                        next_seq = min_seq
+                        gap_since_ts = None
+                        continue
+                    break
+
+                gap_since_ts = None
                 res = pending.pop(next_seq)
                 next_seq += 1
 
@@ -216,6 +337,41 @@ def _cmd_run(args: Any) -> int:
                     extra["kimi"] = "skip"
                     if filter_reason:
                         extra["filter_reason"] = str(filter_reason)
+
+                asr_meta = res.get("asr_meta") or {}
+                asr_speaker = ""
+                if isinstance(asr_meta, dict):
+                    asr_speaker = str(asr_meta.get("speaker") or "").strip()
+
+                speaker = ""
+                speaker_sim = 0.0
+                speaker_from_sd = False
+                if sd_clusterer is not None:
+                    emb = res.get("speaker_embedding")
+                    if emb is not None:
+                        try:
+                            assign = sd_clusterer.assign(emb)
+                            speaker = assign.label
+                            speaker_sim = float(assign.similarity)
+                            if speaker and speaker != "spk?":
+                                extra["speaker"] = speaker
+                                speaker_from_sd = True
+                        except Exception:
+                            speaker = ""
+                            speaker_sim = 0.0
+                if (not speaker) and asr_speaker and "speaker" not in extra:
+                    speaker = asr_speaker
+                    extra["speaker"] = speaker
+
+                if isinstance(asr_meta, dict):
+                    for k, v in asr_meta.items():
+                        if k == "speaker":
+                            continue
+                        if k in extra:
+                            continue
+                        if v is None:
+                            continue
+                        extra[str(k)] = str(v)
 
                 t_local = res.get("time_local") or datetime.now(tz)
                 transcript_writer.append_utterance(
@@ -243,10 +399,24 @@ def _cmd_run(args: Any) -> int:
                             "status": status,
                             "filtered": filtered,
                             "filter_reason": filter_reason,
+                            "speaker": speaker or None,
+                            "speaker_sim": round(speaker_sim, 3) if speaker_from_sd else None,
+                            "speaker_count": sd_clusterer.speaker_count()
+                            if (speaker_from_sd and sd_clusterer)
+                            else None,
                             "worker_id": int(res.get("worker_id") or 0),
                         },
                     }
                 )
+
+                if show_asr_in_overlay and (not filtered) and text_out:
+                    shown = text_out.strip()
+                    if len(shown) > 220:
+                        shown = shown[:219].rstrip() + "…"
+                    if speaker:
+                        overlay_q.put(f"ASR: {speaker}: {shown}")
+                    else:
+                        overlay_q.put(f"ASR: {shown}")
 
                 if filtered:
                     status_q.put(f"ASR filtered ({filter_reason or 'unknown'}): {text_out[:60]}")
@@ -324,14 +494,29 @@ def _cmd_run(args: Any) -> int:
                 if throttle_s > 0 and (now_ts - last_sent_ts) < throttle_s:
                     return
 
-                texts = [p.block.text.strip() for p in pending if p.block.text.strip()]
-                if not texts:
+                raw_texts: list[str] = []
+                prompt_lines: list[str] = []
+                speakers: list[str] = []
+                for p in pending:
+                    t = p.block.text.strip()
+                    if not t:
+                        continue
+                    raw_texts.append(t)
+                    spk = (p.block.meta.get("speaker") or "").strip()
+                    if spk:
+                        speakers.append(spk)
+                        prompt_lines.append(f"{spk}: {t}")
+                    else:
+                        prompt_lines.append(t)
+                if not raw_texts:
                     pending = []
                     return
-                combined = "\n".join(texts).strip()
+                combined = "\n".join(raw_texts).strip()
                 if min_chars > 0 and meaningful_char_count(combined) < min_chars:
                     pending = []
                     return
+                combined_for_kimi = "\n".join(prompt_lines).strip()
+                trigger_speakers = sorted({s for s in speakers if s})
 
                 last_item = pending[-1]
                 trigger = last_item.block
@@ -342,15 +527,22 @@ def _cmd_run(args: Any) -> int:
                 recent = last_item.recent_context[-recent_n:] if recent_n > 0 else []
                 trigger_dt = _parse_transcript_time(trigger.time_local_str, tz) or datetime.now(tz)
 
-                recent_text = "\n\n".join(
-                    [f"[{b.time_local_str}] {b.text.strip()}" for b in recent if b.text.strip()]
-                ).strip()
+                def _fmt_ctx(b: TranscriptBlock) -> str:
+                    txt = b.text.strip()
+                    if not txt:
+                        return ""
+                    spk = (b.meta.get("speaker") or "").strip()
+                    if spk:
+                        return f"[{b.time_local_str} {spk}] {txt}"
+                    return f"[{b.time_local_str}] {txt}"
+
+                recent_text = "\n\n".join([_fmt_ctx(b) for b in recent if b.text.strip()]).strip()
                 if summary_md.strip():
                     recent_text = f"(context summary)\n{summary_md.strip()}\n\n(recent)\n{recent_text}".strip()
 
                 prompt = (
                     prompt_template.replace("{{recent_transcripts}}", recent_text)
-                    .replace("{{last_utterance}}", combined)
+                    .replace("{{last_utterance}}", combined_for_kimi or combined)
                     .strip()
                 )
 
@@ -374,7 +566,11 @@ def _cmd_run(args: Any) -> int:
                             "type": "kimi_response",
                             "id": event_id,
                             "time": now_iso(now),
-                            "trigger": {"utterance_time": now_iso(trigger_dt), "text": combined},
+                            "trigger": {
+                                "utterance_time": now_iso(trigger_dt),
+                                "text": combined,
+                                "speakers": trigger_speakers,
+                            },
                             "summary": "Kimi: runner error",
                             "keywords": [],
                             "full_markdown": "```text\n" + str(e) + "\n```",
@@ -393,7 +589,7 @@ def _cmd_run(args: Any) -> int:
                             },
                         }
                     )
-                    overlay_q.put("Kimi: runner error")
+                    emit_kimi_overlay("Kimi: runner error")
                     pending = []
                     return
 
@@ -405,7 +601,7 @@ def _cmd_run(args: Any) -> int:
                             rate_limit_backoff_s = min(rl_max_s, rate_limit_backoff_s + rl_step_s)
                             backoff_until_ts = time.time() + rate_limit_backoff_s
                         if classified == "rate_limited" and logged_rate_limit:
-                            overlay_q.put(f"Kimi: rate_limited (backoff {int(rate_limit_backoff_s)}s)")
+                            emit_kimi_overlay(f"Kimi: rate_limited (backoff {int(rate_limit_backoff_s)}s)")
                             return
                         logged_rate_limit = classified == "rate_limited"
                         _save_kimi_raw(cfg, event_id, run.output_text)
@@ -422,7 +618,11 @@ def _cmd_run(args: Any) -> int:
                                 "type": "kimi_response",
                                 "id": event_id,
                                 "time": now_iso(now),
-                                "trigger": {"utterance_time": now_iso(trigger_dt), "text": combined},
+                                "trigger": {
+                                    "utterance_time": now_iso(trigger_dt),
+                                    "text": combined,
+                                    "speakers": trigger_speakers,
+                                },
                                 "summary": summary,
                                 "keywords": [],
                                 "full_markdown": "```text\n" + msg + "\n```" if msg else "",
@@ -443,9 +643,9 @@ def _cmd_run(args: Any) -> int:
                             }
                         )
                         if classified == "rate_limited":
-                            overlay_q.put(f"Kimi: rate_limited (backoff {int(rate_limit_backoff_s)}s)")
+                            emit_kimi_overlay(f"Kimi: rate_limited (backoff {int(rate_limit_backoff_s)}s)")
                         else:
-                            overlay_q.put(f"Kimi: {classified}")
+                            emit_kimi_overlay(f"Kimi: {classified}")
                         if classified != "rate_limited":
                             pending = []
                         return
@@ -462,7 +662,11 @@ def _cmd_run(args: Any) -> int:
                             "type": "kimi_response",
                             "id": event_id,
                             "time": now_iso(now),
-                            "trigger": {"utterance_time": now_iso(trigger_dt), "text": combined},
+                            "trigger": {
+                                "utterance_time": now_iso(trigger_dt),
+                                "text": combined,
+                                "speakers": trigger_speakers,
+                            },
                             "summary": parsed.summary,
                             "keywords": parsed.keywords,
                             "full_markdown": parsed.full_markdown,
@@ -478,7 +682,7 @@ def _cmd_run(args: Any) -> int:
                             },
                         }
                         events_writer.append(event)
-                        overlay_q.put(parsed.summary)
+                        emit_kimi_overlay(parsed.summary)
                         _append_context_summary(cfg, trigger_dt, combined, parsed.summary, parsed.keywords)
                         rate_limit_backoff_s = 0.0
                         backoff_until_ts = 0.0
@@ -490,7 +694,11 @@ def _cmd_run(args: Any) -> int:
                                 "type": "kimi_response",
                                 "id": event_id,
                                 "time": now_iso(now),
-                                "trigger": {"utterance_time": now_iso(trigger_dt), "text": combined},
+                                "trigger": {
+                                    "utterance_time": now_iso(trigger_dt),
+                                    "text": combined,
+                                    "speakers": trigger_speakers,
+                                },
                                 "summary": (run.output_text.strip()[:30] or "Kimi: parse error"),
                                 "keywords": [],
                                 "full_markdown": "```text\n" + run.output_text.strip() + "\n```",
@@ -509,7 +717,7 @@ def _cmd_run(args: Any) -> int:
                                 },
                             }
                         )
-                        overlay_q.put("Kimi: parse error")
+                        emit_kimi_overlay("Kimi: parse error")
                 else:
                     _save_kimi_raw(cfg, event_id, run.output_text)
                     events_writer.append(
@@ -517,7 +725,11 @@ def _cmd_run(args: Any) -> int:
                             "type": "kimi_response",
                             "id": event_id,
                             "time": now_iso(now),
-                            "trigger": {"utterance_time": now_iso(trigger_dt), "text": combined},
+                            "trigger": {
+                                "utterance_time": now_iso(trigger_dt),
+                                "text": combined,
+                                "speakers": trigger_speakers,
+                            },
                             "summary": f"Kimi: {run.status}",
                             "keywords": [],
                             "full_markdown": "```text\n" + run.output_text.strip() + "\n```",
@@ -535,7 +747,7 @@ def _cmd_run(args: Any) -> int:
                             },
                         }
                     )
-                    overlay_q.put(f"Kimi: {run.status}")
+                    emit_kimi_overlay(f"Kimi: {run.status}")
 
                 if cfg.kimi.context_compact_every_calls > 0 and (
                     kimi_calls % int(cfg.kimi.context_compact_every_calls) == 0
@@ -599,6 +811,27 @@ def _cmd_run(args: Any) -> int:
     stop_event.set()
     if server is not None:
         server.should_exit = True
+    # Give background threads a moment to shut down cleanly.
+    # On macOS, exiting while PortAudio is still tearing down can crash the process.
+    try:
+        listener_thread.join(timeout=2.0)
+    except Exception:
+        pass
+    if watcher_thread is not None:
+        try:
+            watcher_thread.join(timeout=1.0)
+        except Exception:
+            pass
+    if kimi_thread is not None:
+        try:
+            kimi_thread.join(timeout=1.0)
+        except Exception:
+            pass
+    if server_thread is not None:
+        try:
+            server_thread.join(timeout=1.0)
+        except Exception:
+            pass
     return 0
 
 

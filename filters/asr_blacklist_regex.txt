@@ -14,8 +14,23 @@
 # common filler / hesitation (allow trailing punctuation)
 ^(嗯|嗯嗯|呃|额|啊|唔|哈|嘿|哎|哦|对|好|行|是|可以|好的)+[。.!?！？…，,]*$
 
+# more standalone fillers (observed in logs)
+^(那个|那啥|然后|所以|的话|是的|唉|诶|欸|咳|喂|我|们|系|系啊|系我)[。.!?！？…，,]*$
+
 # single ascii letter (observed: "I.", "W.")
 (?i)^[a-z][.。!?！？…，,]*$
+
+# repeated single-letter tokens (observed: "I I.")
+(?i)^(?:[a-z]\s+){1,3}[a-z][.。!?！？…，,]*$
+
+# single digit (often VAD false positives)
+^[0-9][.。!?！？…，,]*$
+
+# English acknowledgements / interjections
+(?i)^(ok|okay|okey|alright|right|sure|yep|nope|oh|uh|um|hmm)[.。!?！？…，,]*$
+
+# short Japanese kana-only outputs (common false positives)
+^[\u3040-\u309F\u30A0-\u30FF]{1,3}[.。!?！？…，,]*$
 
 # observed frequent false positives in current logs
 (?i)^yeah[.。!?！？…]*$

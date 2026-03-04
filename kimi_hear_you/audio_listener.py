@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import queue
 import time
 from dataclasses import dataclass
 from datetime import datetime
@@ -42,6 +43,11 @@ class AudioListener:
         if cfg.vad.backend != "webrtcvad":
             raise ValueError(f"Unsupported VAD backend: {cfg.vad.backend}")
 
+        # Keep a monotonic sequence across stream restarts. If seq resets, downstream
+        # ordered writers can accumulate unbounded buffers.
+        self._seq = 0
+        self._queue_full_last_log_ts = 0.0
+
         self.segmenter = WebRtcVadSegmenter(
             sample_rate=cfg.audio.sample_rate,
             frame_ms=cfg.audio.frame_ms,
@@ -73,7 +79,6 @@ class AudioListener:
 
         device = None if audio.device == "default" else audio.device
 
-        seq = 0
         with sd.RawInputStream(
             samplerate=audio.sample_rate,
             channels=audio.channels,
@@ -91,5 +96,17 @@ class AudioListener:
                 seg: Optional[UtteranceAudio] = self.segmenter.process_frame(frame)
                 if seg is not None:
                     t = datetime.now(self.tz)
-                    seq += 1
-                    self.out_queue.put(Utterance(seq=seq, time_local=t, audio=seg))
+                    next_seq = self._seq + 1
+                    utt = Utterance(seq=next_seq, time_local=t, audio=seg)
+                    # If ASR falls behind, avoid unbounded buffering.
+                    # For a bounded queue this blocks with periodic stop checks.
+                    while not (self.stop_event and self.stop_event.is_set()):
+                        try:
+                            self.out_queue.put(utt, timeout=0.2)
+                            self._seq = next_seq
+                            break
+                        except queue.Full:
+                            now = time.time()
+                            if self.status_queue and (now - self._queue_full_last_log_ts) >= 2.0:
+                                self._queue_full_last_log_ts = now
+                                self.status_queue.put("ASR backlog: utterance queue full (blocking)")

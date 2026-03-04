@@ -33,10 +33,47 @@ class AsrConfig:
     engine: str = "sensevoice-small"
     model_path: str = "~/.cache/huggingface/hub/models--FunAudioLLM--SenseVoiceSmall/"
     device: str = "cpu"  # auto | cpu | cuda:0 | mps
+    # When using Apple Silicon / CUDA, this can cap how much memory the backend is allowed
+    # to allocate. 0 disables (recommended unless you see runaway memory).
+    mps_memory_fraction: float = 0.0
     workers: int = 1
     timeout_ms: int = 15000
     language: str = "auto"
     use_itn: bool = True
+    # Defensive backpressure / ordering safety
+    utterance_queue_maxsize: int = 32  # 0 = unbounded
+    asr_out_queue_maxsize: int = 128  # 0 = unbounded
+    writer_gap_timeout_ms: int = 5000  # skip missing seq after this time (0 disables)
+    writer_max_pending: int = 512  # flush/skip if pending grows beyond this (0 disables)
+    # FunASR pipeline models (used when engine=paraformer-vad-punc-spk)
+    funasr_model: str = "paraformer-zh"
+    funasr_hub: str = "hf"  # hf | ms
+    vad_model: str = "fsmn-vad"
+    punc_model: str = "ct-punc"
+    spk_model: str = "cam++"
+    spk_mode: str = "punc_segment"  # default | vad_segment | punc_segment
+
+
+@dataclass
+class SdConfig:
+    # Speaker Diarization (online clustering on speaker embeddings)
+    enabled: bool = False
+    # FunASR speaker embedding model (HF alias: "cam++" -> funasr/campplus)
+    model: str = "cam++"
+    hub: str = "hf"  # hf | ms
+    device: str = "auto"  # auto | cpu | cuda:0 | mps
+    # Optional cap for Apple Silicon MPS memory usage. 0 disables.
+    mps_memory_fraction: float = 0.0
+    # Cosine similarity threshold for "same speaker"
+    cosine_threshold: float = 0.75
+    # Limit number of speaker clusters
+    max_speakers: int = 6
+    # Centroid update EMA factor (0 -> auto by counts)
+    ema_alpha: float = 0.15
+    # Skip embedding for too-short utterances
+    min_duration_ms: int = 900
+    # Crop to VAD speech region before embedding
+    use_vad_crop: bool = True
 
 
 @dataclass
@@ -114,6 +151,7 @@ class AppConfig:
     audio: AudioConfig = field(default_factory=AudioConfig)
     vad: VadConfig = field(default_factory=VadConfig)
     asr: AsrConfig = field(default_factory=AsrConfig)
+    sd: SdConfig = field(default_factory=SdConfig)
     filters: FilterConfig = field(default_factory=FilterConfig)
     storage: StorageConfig = field(default_factory=StorageConfig)
     kimi: KimiConfig = field(default_factory=KimiConfig)
@@ -165,6 +203,7 @@ def finalize_config(cfg: AppConfig, base_dir: Path) -> None:
         _resolve_path(base_dir, cfg.filters.blacklist_regex_path)
     )
     cfg.asr.model_path = str(Path(cfg.asr.model_path).expanduser())
+    cfg.sd.model = str(Path(cfg.sd.model).expanduser()) if "~" in str(cfg.sd.model) else cfg.sd.model
 
 
 def ensure_storage_dirs(cfg: AppConfig) -> None:
